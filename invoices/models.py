@@ -183,6 +183,12 @@ class Invoice(models.Model):
     # every row in invoice table is like instances of Invoice class right. when on anywhere we get a row it is a class of Invoice. 
     # when we call like balance_due every time it get grand total and reduce amount_paid and give us the values instead of recording everything
     
+    EDITABLE_STATUSES = (Status.ISSUED, Status.PARTIALLY_PAID)
+
+    @property
+    def can_edit(self):
+        return self.status in self.EDITABLE_STATUSES
+    
     @property
     def amount_paid(self):
         total = self.payments.aggregate(s=Sum("amount"))["s"]
@@ -385,3 +391,61 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"{self.invoice_id} · {self.kind} · {self.amount}"
+
+# ---------------------------------------------------------------------------
+# Edit audit trail (append-only)
+# ---------------------------------------------------------------------------
+class InvoiceEdit(models.Model):
+
+    # One row per saved edit of an already-issued invoice.
+    #
+    # Because an invoice can now change after it was issued, a paper copy may
+    # already be in the customer's hands while the stored version moves on.
+    # Every edit is therefore recorded: who did it, when, what the total and
+    # status were before and after, how much had already been paid at that
+    # moment, which payment conflicts were shown, and whether the user chose
+    # to override them. Nothing here is ever edited or deleted.
+
+    invoice = models.ForeignKey(
+        Invoice, on_delete=models.CASCADE, related_name="edits"
+    )
+    edited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="invoice_edits",
+    )
+    edited_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    # the money picture, before and after — so the ledger stays reconstructible
+    total_before = models.DecimalField(max_digits=12, decimal_places=2)
+    total_after = models.DecimalField(max_digits=12, decimal_places=2)
+    amount_paid = models.DecimalField(max_digits=12, decimal_places=2)
+    status_before = models.CharField(max_length=16)
+    status_after = models.CharField(max_length=16)
+
+    # the conflicts the user was shown, and whether they pressed through them
+    conflicts = models.JSONField(default=list)
+    overridden = models.BooleanField(default=False)
+
+    # field-level diff, e.g.
+    #   {"items": {"before": [...], "after": [...]},
+    #    "warranty_stamp": {"before": "NONE", "after": "SIX_MONTHS"}}
+    changes = models.JSONField(default=dict)
+
+    class Meta:
+        db_table = "invoice_edit"
+        ordering = ["-edited_at"]
+        indexes = [
+            models.Index(fields=["invoice"]),
+            models.Index(fields=["edited_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.invoice_id} edited {self.edited_at:%Y-%m-%d %H:%M}"
+
+    @property
+    def changed_fields(self):
+        """The names of what this edit touched — for the UI's one-line summary."""
+        return sorted(self.changes.keys())

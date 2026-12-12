@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import Invoice, InvoiceItem, Payment, InvoiceCounter, CompanyConfig
+from .models import Invoice, InvoiceItem, Payment, InvoiceCounter, CompanyConfig, InvoiceEdit
 from customers.models import Customer
 
 # To disable the CRFS token checking. cuz we proviod our own token 
@@ -43,6 +43,8 @@ def invoice_to_dict(invoice, full=False):
         'balance_due': str(invoice.balance_due),
         # invoice_to_dict
         'has_seal': invoice.has_seal,
+        # editable until it is fully paid; PAID / CANCELLED are final
+        'can_edit': invoice.can_edit,
     }
 
     # the detail view needs the whole picture; the list view stays lean
@@ -105,6 +107,28 @@ def invoice_to_dict(invoice, full=False):
         )
 
         data['signature_image'] = invoice.signature_image or None 
+
+                # --- the edit history (append-only, newest first) ----------------
+        edits = list(invoice.edits.select_related('edited_by')[:25])
+        data['edit_count'] = len(edits)
+        data['edits'] = [
+            {
+                'id': e.id,
+                'edited_by': (
+                    (e.edited_by.get_full_name() or e.edited_by.username)
+                    if e.edited_by else None
+                ),
+                'edited_at': e.edited_at.isoformat(),
+                'total_before': str(e.total_before),
+                'total_after': str(e.total_after),
+                'amount_paid': str(e.amount_paid),
+                'status_before': e.status_before,
+                'status_after': e.status_after,
+                'overridden': e.overridden,
+                'fields': e.changed_fields,
+            }
+            for e in edits
+        ]
 
     return data
 
@@ -171,6 +195,183 @@ def read_company_override(data):
         'terms_and_conditions': [t.strip() for t in terms],
         'bank_details': {k: str(bank.get(k, '')).strip() for k in ('name', 'account_no', 'bank', 'branch')},
     }
+
+# ===========================================================================
+# EDITING AN ISSUED INVOICE (until it is fully paid)
+# ===========================================================================
+#
+# An invoice used to be frozen the moment it was issued. It is now frozen when
+# it is fully PAID: until then the items and the warranty can be corrected.
+# Everything below exists to make that safe:
+#
+#   ApiProblem        raise, never return, once the transaction has written
+#                     something — a plain `return` inside atomic() COMMITS.
+#   build_items       re-create the line rows and re-freeze the totals
+#   detect_conflicts  what the user must confirm when money is already in
+#
+# ---------------------------------------------------------------------------
+
+
+class ApiProblem(Exception):
+
+    # A clean HTTP answer raised from inside a transaction.
+    #
+    # This matters: returning a JsonResponse from inside `with
+    # transaction.atomic():` ends the block NORMALLY, so everything written
+    # so far is COMMITTED. Raising rolls it back. Every refusal after the
+    # first write — including the 409 that asks the user to override — has to
+    # travel as an exception, or a rejected edit would be half-applied.
+
+    def __init__(self, message, status=400, extra=None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.extra = extra or {}
+
+    def response(self):
+        return JsonResponse({'error': self.message, **self.extra}, status=self.status)
+
+
+def seal_label(has_seal, signature_image):
+    """The three approval-box states, as one readable word for the audit log."""
+    if not has_seal:
+        return 'NONE'
+    return 'SIGNED' if signature_image else 'SEAL'
+
+
+def item_snapshot(invoice):
+    """The invoice's line rows as plain JSON — used for the before/after diff."""
+    return [
+        {
+            'position': i.position,
+            'description': i.description,
+            'model': i.model,
+            'part_number': i.part_number,
+            'brand': i.brand,
+            'quantity': str(i.quantity),
+            'unit_price': str(i.unit_price),
+            'discount_percent': str(i.discount_percent),
+            'warranty': i.warranty,
+            'line_total': str(i.line_total),
+        }
+        for i in invoice.items.all().order_by('position')
+    ]
+
+
+def build_items(invoice, raw_items):
+
+    # Create this invoice's line rows from the request payload and return the
+    # new grand total. Each line_total is re-frozen with the SAME model helper
+    # the create path uses, so an edited invoice adds up exactly like a new one.
+    # Raises ApiProblem (→ 400) on anything that isn't a sane number.
+
+    grand_total = Decimal('0.00')
+
+    for index, raw in enumerate(raw_items):
+        if not isinstance(raw, dict):
+            raise ApiProblem(f'Item {index + 1} is not an object')
+
+        description = str(raw.get('description', '')).strip()
+        if not description:
+            raise ApiProblem(f'Item {index + 1} needs a description')
+
+        warranty = raw.get('warranty', 'NONE') or 'NONE'
+        if warranty not in Invoice.Warranty.values:
+            raise ApiProblem(f'Item {index + 1}: {warranty!r} is not a valid warranty')
+
+        try:
+            quantity = to_decimal(raw.get('quantity', 0), 'quantity')
+            unit_price = to_decimal(raw.get('unit_price', 0), 'unit_price')
+            discount = to_decimal(raw.get('discount_percent', 0) or 0, 'discount_percent')
+        except ValueError as e:
+            raise ApiProblem(f'Item {index + 1}: {e}')
+
+        if quantity <= 0:
+            raise ApiProblem(f'Item {index + 1}: quantity must be greater than zero')
+        if unit_price < 0:
+            raise ApiProblem(f'Item {index + 1}: unit price cannot be negative')
+        if not (Decimal('0') <= discount <= Decimal('100')):
+            raise ApiProblem(f'Item {index + 1}: discount must be between 0 and 100')
+
+        item = InvoiceItem(
+            invoice=invoice,
+            position=index,
+            description=description,
+            model=str(raw.get('model', '') or '').strip(),
+            part_number=str(raw.get('part_number', '') or '').strip(),
+            brand=str(raw.get('brand', '') or '').strip(),
+            quantity=quantity,
+            unit_price=unit_price,
+            discount_percent=discount,
+            warranty=warranty,
+        )
+        item.line_total = item.compute_line_total()   # re-freeze it
+        item.save()
+        grand_total += item.line_total
+
+    return grand_total
+
+
+def derive_status(paid, grand_total):
+
+    # The status an invoice should have, read from the payment rows alone.
+    # Payments are never touched by an edit, so after the total moves this is
+    # the only thing that decides whether it is still owed, part paid or done.
+
+    if paid <= 0:
+        return Invoice.Status.ISSUED
+    if paid >= grand_total:
+        return Invoice.Status.PAID
+    return Invoice.Status.PARTIALLY_PAID
+
+
+def detect_conflicts(old_total, new_total, paid):
+
+    # What the user has to be warned about before the edit is saved.
+    #
+    # No money in yet, or the total didn't move → nothing to warn about, the
+    # edit just saves. Money in AND the total moved → exactly one conflict,
+    # the most serious one that applies:
+    #
+    #   OVERPAID      the new total is below what has already been received
+    #   BECOMES_PAID  the new total equals it, so saving also FREEZES it
+    #   BALANCE_CHANGED  the balance the customer was told has changed
+
+    if paid <= 0 or new_total == old_total:
+        return []
+
+    if new_total < paid:
+        return [{
+            'code': 'OVERPAID',
+            'severity': 'danger',
+            'message': (
+                f'The new total (LKR {new_total:,.2f}) is less than the '
+                f'LKR {paid:,.2f} already received. The customer would be '
+                f'overpaid by LKR {paid - new_total:,.2f}, and the invoice '
+                f'becomes PAID — which also freezes it for good.'
+            ),
+        }]
+
+    if new_total == paid:
+        return [{
+            'code': 'BECOMES_PAID',
+            'severity': 'danger',
+            'message': (
+                f'The new total exactly matches the LKR {paid:,.2f} already '
+                f'received, so saving this marks the invoice PAID. A paid '
+                f'invoice is frozen — you will not be able to edit it again.'
+            ),
+        }]
+
+    return [{
+        'code': 'BALANCE_CHANGED',
+        'severity': 'warning',
+        'message': (
+            f'LKR {paid:,.2f} has already been received on this invoice. '
+            f'The balance due changes from LKR {old_total - paid:,.2f} to '
+            f'LKR {new_total - paid:,.2f}.'
+        ),
+    }]
 
 @method_decorator(csrf_exempt, name='dispatch')
 class InvoiceListCreateView(View):
@@ -356,12 +557,31 @@ class InvoiceListCreateView(View):
 
         return JsonResponse(invoice_to_dict(invoice, full=True), status=201)
 
+@method_decorator(csrf_exempt, name='dispatch')
 class InvoiceDetailView(View):
 
-    # GET /api/invoices/<int:pk>/
+    # GET   /api/invoices/<int:pk>/
     #
     # Everything the document engine needs in one call: header,
     # items, payments, and the computed render flags.
+    #
+    # PATCH /api/invoices/<int:pk>/
+    #
+    # Edit an invoice that is NOT yet fully paid. Items and the warranty are
+    # the point of it; the number, series, issue date, who created it and the
+    # payment rows are never touched. Totals are recomputed and re-frozen,
+    # the status is re-derived from the payments, and the whole thing is
+    # written to the invoice_edit audit trail.
+    #
+    # Body (every key optional — send only what changed):
+    #   {items: [...], warranty_stamp, notes, customer,
+    #    has_seal, signed_by, signature_image, company: {...},
+    #    override: true}
+    #
+    # 409 + {needs_override: true, conflicts: [...], preview: {...}} means the
+    # edit clashes with money already received: show it, and send the same
+    # body again with override: true if the user accepts. NOTHING is saved on
+    # a 409 — the transaction is rolled back.
 
     def get(self, request, pk):
         try:
@@ -370,6 +590,200 @@ class InvoiceDetailView(View):
             return JsonResponse({'error': 'Invoice not found'}, status=404)
 
         return JsonResponse(invoice_to_dict(invoice, full=True))
+
+    def patch(self, request, pk):
+        try:
+            data = json.loads(request.body) if request.body else {}
+        except json.JSONDecodeError:
+            return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+        if not isinstance(data, dict):
+            return JsonResponse({'error': 'Body must be a JSON object'}, status=400)
+
+        try:
+            with transaction.atomic():
+                invoice = self._apply_edit(request, pk, data)
+        except ApiProblem as problem:
+            # rolled back by the raise — a refused edit leaves no trace
+            return problem.response()
+
+        return JsonResponse(invoice_to_dict(invoice, full=True))
+
+    # -- the whole edit, inside the caller's transaction --------------------
+    def _apply_edit(self, request, pk, data):
+        override = data.get('override') is True
+
+        try:
+            invoice = (
+                Invoice.objects
+                .select_for_update()            # row lock: a payment landing at
+                .select_related(                # the same moment waits for us
+                    'customer', 'created_by', 'signed_by', 'company_config'
+                )
+                .get(id=pk)
+            )
+        except Invoice.DoesNotExist:
+            raise ApiProblem('Invoice not found', 404)
+
+        # ---- the freeze rule -------------------------------------------
+        if invoice.status == Invoice.Status.CANCELLED:
+            raise ApiProblem(
+                'This invoice is cancelled — it can no longer be edited.', 409
+            )
+        if invoice.status == Invoice.Status.PAID:
+            raise ApiProblem(
+                'This invoice is fully paid and frozen. To change it now, cancel '
+                'it and issue a new one.', 409
+            )
+
+        old_status = invoice.status
+        old_total = invoice.grand_total
+        paid = invoice.amount_paid               # read UNDER the lock
+        items_before = item_snapshot(invoice)
+        changes = {}
+
+        # ---- customer (also re-snapshots the printed name & mobile) ----
+        if data.get('customer'):
+            try:
+                new_customer = Customer.objects.get(id=data['customer'])
+            except (Customer.DoesNotExist, ValueError, TypeError):
+                raise ApiProblem('Customer not found', 404)
+            if new_customer.id != invoice.customer_id:
+                changes['customer'] = {
+                    'before': invoice.customer_name,
+                    'after': new_customer.name,
+                }
+                invoice.customer = new_customer
+                invoice.customer_name = new_customer.name
+                invoice.customer_mobile = new_customer.mobile
+
+        # ---- warranty stamp --------------------------------------------
+        if 'warranty_stamp' in data:
+            stamp = data.get('warranty_stamp') or 'NONE'
+            if stamp not in Invoice.Warranty.values:
+                raise ApiProblem(f'{stamp!r} is not a valid warranty stamp')
+            if stamp != invoice.warranty_stamp:
+                changes['warranty_stamp'] = {
+                    'before': invoice.warranty_stamp, 'after': stamp
+                }
+                invoice.warranty_stamp = stamp
+
+        # ---- internal note ---------------------------------------------
+        if 'notes' in data:
+            notes = str(data.get('notes') or '')
+            if notes != invoice.notes:
+                changes['notes'] = {'before': invoice.notes, 'after': notes}
+                invoice.notes = notes
+
+        # ---- approval box: no seal / seal / seal + signature -----------
+        if 'has_seal' in data or 'signed_by' in data or 'signature_image' in data:
+            try:
+                signed_by_id, signature_image = read_signature(data, request.user)
+            except PermissionError as e:
+                raise ApiProblem(str(e), 403)
+            except ValueError as e:
+                raise ApiProblem(str(e))
+
+            has_seal = data.get('has_seal', invoice.has_seal) is not False
+            if not has_seal:
+                signed_by_id, signature_image = None, ''
+
+            before = seal_label(invoice.has_seal, invoice.signature_image)
+            after = seal_label(has_seal, signature_image)
+            if (before != after) or signed_by_id != invoice.signed_by_id:
+                changes['seal'] = {'before': before, 'after': after}
+
+            invoice.has_seal = has_seal
+            invoice.signed_by_id = signed_by_id
+            invoice.signature_image = signature_image
+
+        # ---- terms & bank for THIS invoice -----------------------------
+        # CompanyConfig rows are immutable and de-duplicated, so pinning a
+        # different version here cannot disturb any other invoice.
+        try:
+            company_override = read_company_override(data)
+        except ValueError as e:
+            raise ApiProblem(str(e))
+
+        if company_override is not None:
+            base = invoice.company_config
+            version = CompanyConfig.get_or_publish(
+                company_email=base.company_email,
+                company_phone=base.company_phone,
+                terms_and_conditions=company_override['terms_and_conditions'],
+                bank_details=company_override['bank_details'],
+                make_current=False,              # this invoice only
+            )
+            if version.id != invoice.company_config_id:
+                changes['company_config'] = {
+                    'before': invoice.company_config_id, 'after': version.id
+                }
+                invoice.company_config = version
+
+        # ---- items: rewrite the rows, re-freeze the totals -------------
+        new_total = old_total
+        if 'items' in data:
+            raw_items = data.get('items') or []
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ApiProblem('At least one item is required')
+
+            invoice.items.all().delete()                  # rolled back on any raise
+            new_total = build_items(invoice, raw_items)
+            invoice.grand_total = new_total
+
+            items_after = item_snapshot(invoice)
+            if items_after != items_before:
+                changes['items'] = {'before': items_before, 'after': items_after}
+
+        # ---- status, straight from the untouched payment rows ----------
+        new_status = derive_status(paid, new_total)
+
+        # ---- anything to warn about before we commit? ------------------
+        conflicts = detect_conflicts(old_total, new_total, paid)
+        preview = {
+            'invoice_number': invoice.invoice_number,
+            'grand_total_before': str(old_total),
+            'grand_total_after': str(new_total),
+            'amount_paid': str(paid),
+            'balance_due_before': str(old_total - paid),
+            'balance_due_after': str(new_total - paid),
+            'overpaid_by': str(max(paid - new_total, Decimal('0.00'))),
+            'status_before': old_status,
+            'status_after': new_status,
+            'freezes': new_status == Invoice.Status.PAID,
+        }
+
+        if conflicts and not override:
+            raise ApiProblem(
+                'These changes affect money already received on this invoice.',
+                409,
+                {'needs_override': True, 'conflicts': conflicts, 'preview': preview},
+            )
+
+        # nothing actually changed → don't write an audit row for a no-op
+        if not changes:
+            return invoice
+
+        invoice.status = new_status
+        invoice.save()
+
+        InvoiceEdit.objects.create(
+            invoice=invoice,
+            edited_by=(
+                request.user
+                if getattr(request.user, 'is_authenticated', False) else None
+            ),
+            total_before=old_total,
+            total_after=new_total,
+            amount_paid=paid,
+            status_before=old_status,
+            status_after=new_status,
+            conflicts=conflicts,
+            overridden=bool(conflicts and override),
+            changes=changes,
+        )
+
+        return invoice
 
 
 @method_decorator(csrf_exempt, name='dispatch')

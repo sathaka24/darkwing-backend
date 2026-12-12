@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Invoice, InvoiceItem, Payment, InvoiceCounter
+from .models import Invoice, InvoiceItem, Payment, InvoiceCounter, InvoiceEdit
 
 
 class InvoiceItemInline(admin.TabularInline):
@@ -29,7 +29,7 @@ class InvoiceAdmin(admin.ModelAdmin):
         "invoice_number", "grand_total",
         "created_at", "updated_at", "cancelled_at",
     )
-    inlines = [InvoiceItemInline, PaymentInline]
+    inlines = [InvoiceItemInline, PaymentInline, InvoiceEditInline]
     date_hierarchy = "issue_date"
 
 
@@ -44,3 +44,38 @@ class PaymentAdmin(admin.ModelAdmin):
 class InvoiceCounterAdmin(admin.ModelAdmin):
     list_display = ("year", "last_no")
     readonly_fields = ("year", "last_no")
+
+class InvoiceEditInline(admin.TabularInline):
+    # The audit trail, read-only: edits are recorded, never authored by hand.
+    model = InvoiceEdit
+    extra = 0
+    can_delete = False
+    fields = (
+        "edited_at", "edited_by", "total_before", "total_after",
+        "amount_paid", "status_before", "status_after", "overridden",
+    )
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+@admin.register(InvoiceEdit)
+class InvoiceEditAdmin(admin.ModelAdmin):
+    # Every post-issue change to an invoice, newest first. Fully read-only:
+    # the whole point of the trail is that it cannot be rewritten.
+    list_display = (
+        "invoice", "edited_at", "edited_by",
+        "total_before", "total_after", "status_after", "overridden",
+    )
+    list_filter = ("overridden", "status_after", "edited_at")
+    search_fields = ("invoice__invoice_number",)
+    date_hierarchy = "edited_at"
+
+    def get_readonly_fields(self, request, obj=None):
+        return [f.name for f in self.model._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
