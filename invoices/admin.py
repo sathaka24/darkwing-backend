@@ -14,6 +14,20 @@ class PaymentInline(admin.TabularInline):
     extra = 0
     readonly_fields = ("created_at",)
 
+class InvoiceEditInline(admin.TabularInline):
+    # The audit trail, read-only: edits are recorded, never authored by hand.
+    model = InvoiceEdit
+    extra = 0
+    can_delete = False
+    fields = (
+        "edited_at", "edited_by", "total_before", "total_after",
+        "amount_paid", "status_before", "status_after", "overridden",
+    )
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
 
 @admin.register(Invoice)
 class InvoiceAdmin(admin.ModelAdmin):
@@ -45,19 +59,6 @@ class InvoiceCounterAdmin(admin.ModelAdmin):
     list_display = ("year", "last_no")
     readonly_fields = ("year", "last_no")
 
-class InvoiceEditInline(admin.TabularInline):
-    # The audit trail, read-only: edits are recorded, never authored by hand.
-    model = InvoiceEdit
-    extra = 0
-    can_delete = False
-    fields = (
-        "edited_at", "edited_by", "total_before", "total_after",
-        "amount_paid", "status_before", "status_after", "overridden",
-    )
-    readonly_fields = fields
-
-    def has_add_permission(self, request, obj=None):
-        return False
 
 @admin.register(InvoiceEdit)
 class InvoiceEditAdmin(admin.ModelAdmin):
