@@ -616,7 +616,7 @@ class InvoiceDetailView(View):
         try:
             invoice = (
                 Invoice.objects
-                .select_for_update()            # row lock: a payment landing at
+                .select_for_update(of=('self',))            # row lock: a payment landing at
                 .select_related(                # the same moment waits for us
                     'customer', 'created_by', 'signed_by', 'company_config'
                 )
