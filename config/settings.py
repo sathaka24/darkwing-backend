@@ -58,6 +58,7 @@ INSTALLED_APPS = [
     'invoices',
     'dashboard',
     'twofactor',
+    'stock',
 
     #avoid CORS
     'corsheaders'
