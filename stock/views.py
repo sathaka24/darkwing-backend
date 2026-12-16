@@ -1,3 +1,202 @@
-from django.shortcuts import render
+import json
+from decimal import Decimal, InvalidOperation
 
-# Create your views here.
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
+from django.utils.decorators import method_decorator
+from django.views import View
+from django.views.decorators.csrf import csrf_exempt
+from django.db import transaction
+
+from .models import StockItem, StockItemModel, StockMovement
+from . import services
+
+def _body(request):
+    try:
+        return json.loads(request.body or b"{}")
+    except (ValueError, UnicodeDecodeError):
+        raise _Bad("Invalid JSON.")
+
+
+class _Bad(Exception):
+    def __init__(self, message, status=400):
+        self.message = message
+        self.status = status
+
+
+def _err(exc):
+    return JsonResponse({"error": exc.message}, status=exc.status)
+
+def _dec(value, field, *, places="0.0001", allow_none=False):
+    if value in (None, ""):
+        if allow_none:
+            return None
+        raise _Bad(f"{field} is required.")
+    try:
+        return Decimal(str(value)).quantize(Decimal(places))
+    except (InvalidOperation, ValueError):
+        raise _Bad(f"{field} is not a valid number.")
+
+def _set_models(item, models_list):
+    item.models.all().delete()
+    seen = set()
+    for raw in models_list or []:
+        name = (raw or "").strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            StockItemModel.objects.create(stock_item=item, model=name)
+
+@method_decorator(csrf_exempt, name="dispatch")
+class StockListCreateView(View):
+
+    def get(self, request):
+        qs = StockItem.objects.all().prefetch_related("models")
+
+        search = (request.GET.get("search") or "").strip()
+        if search:
+            from django.db.models import Q
+            qs = qs.filter(
+                Q(part_number__icontains=search)
+                | Q(description__icontains=search)
+                | Q(brand__icontains=search)
+                | Q(models__model__icontains=search)
+            ).distinct()
+
+        model = (request.GET.get("model") or "").strip()
+        if model:
+            qs = qs.filter(models__model__icontains=model).distinct()
+
+        active = request.GET.get("active")
+        if active in ("1", "true", "True"):
+            qs = qs.filter(is_active=True)
+        elif active in ("0", "false", "False"):
+            qs = qs.filter(is_active=False)
+
+        return JsonResponse({"stock": [services.item_to_dict(i) for i in qs]})
+
+    def post(self, request):
+        try:
+            data = _body(request)
+            part_number = (data.get("part_number") or "").strip()
+            description = (data.get("description") or "").strip()
+            if not part_number:
+                raise _Bad("part_number is required.")
+            if not description:
+                raise _Bad("description is required.")
+
+            with transaction.atomic():
+                item = StockItem(
+                    part_number=part_number,
+                    description=description,
+                    brand=(data.get("brand") or "").strip(),
+                    purchaser=(data.get("purchaser") or "").strip(),
+                    unit_weight_grams=_dec(data.get("unit_weight_grams"), "unit_weight_grams", places="0.001", allow_none=True),
+                    purchase_price_rmb=_dec(data.get("purchase_price_rmb"), "purchase_price_rmb", places="0.01", allow_none=True),
+                    rmb_lkr_rate=_dec(data.get("rmb_lkr_rate"), "rmb_lkr_rate", places="0.0001", allow_none=True),
+                    reorder_level=_dec(data.get("reorder_level", "0"), "reorder_level") or Decimal("0"),
+                    notes=(data.get("notes") or "").strip(),
+                )
+                item.save()
+                _set_models(item, data.get("models"))
+
+                opening = _dec(data.get("opening_quantity"), "opening_quantity", allow_none=True)
+                if opening and opening > 0:
+                    services.record_movement(
+                        item, delta=opening,
+                        reason=StockMovement.Reason.PURCHASE,
+                        user=request.user, note="Opening stock",
+                    )
+
+            item.refresh_from_db()
+            return JsonResponse(services.item_to_dict(item), status=201)
+        except _Bad as e:
+            return _err(e)
+
+@method_decorator(csrf_exempt, name="dispatch")
+class StockDetailView(View):
+
+    def get(self, request, pk):
+        item = get_object_or_404(StockItem, pk=pk)
+        return JsonResponse(services.item_to_dict(item, with_movements=True))
+
+    def patch(self, request, pk):
+        item = get_object_or_404(StockItem, pk=pk)
+        try:
+            data = _body(request)
+            with transaction.atomic():
+                if "part_number" in data:
+                    pn = (data.get("part_number") or "").strip()
+                    if not pn:
+                        raise _Bad("part_number cannot be blank.")
+                    item.part_number = pn
+                if "description" in data:
+                    desc = (data.get("description") or "").strip()
+                    if not desc:
+                        raise _Bad("description cannot be blank.")
+                    item.description = desc
+                if "brand" in data:
+                    item.brand = (data.get("brand") or "").strip()
+                # … purchaser / unit_weight_grams / purchase_price_rmb /
+                #    rmb_lkr_rate / reorder_level / is_active / notes …
+                item.save()
+
+                if "models" in data:
+                    _set_models(item, data.get("models"))
+
+            item.refresh_from_db()
+            return JsonResponse(services.item_to_dict(item))
+        except _Bad as e:
+            return _err(e)
+
+    def delete(self, request, pk):
+        item = get_object_or_404(StockItem, pk=pk)
+        if not item.can_delete:
+            return JsonResponse(
+                {"error": "This part has stock history and can't be deleted. "
+                          "Set is_active=false to retire it instead.",
+                 "can_delete": False},
+                status=409,
+            )
+        item.delete()
+        return JsonResponse({"deleted": True})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class StockMovementView(View):
+
+    def get(self, request, pk):
+        item = get_object_or_404(StockItem, pk=pk)
+        rows = item.movements.all()[:200]
+        return JsonResponse({"movements": [services.movement_to_dict(m) for m in rows]})
+
+    def post(self, request, pk):
+        item = get_object_or_404(StockItem, pk=pk)
+        try:
+            data = _body(request)
+            kind = (data.get("kind") or "PURCHASE").upper()
+            delta = _dec(data.get("delta"), "delta")
+            if delta == 0:
+                raise _Bad("delta must be non-zero.")
+            reason = (
+                StockMovement.Reason.PURCHASE if kind == "PURCHASE"
+                else StockMovement.Reason.MANUAL_ADJUST
+            )
+            if reason == StockMovement.Reason.MANUAL_ADJUST and \
+                    (item.quantity_on_hand + delta) < 0:
+                raise _Bad("Adjustment would make stock negative.")
+
+            with transaction.atomic():
+                if kind == "PURCHASE":
+                    # optionally update the part's standard cost
+                    # (purchaser / purchase_price_rmb / rmb_lkr_rate) then item.save()
+                    ...
+                services.record_movement(
+                    item, delta=delta, reason=reason, user=request.user,
+                    note=(data.get("note") or "").strip(),
+                )
+            item.refresh_from_db()
+            return JsonResponse(services.item_to_dict(item, with_movements=True), status=201)
+        except _Bad as e:
+            return _err(e)
+
+    
