@@ -19,6 +19,11 @@ class StockItem(models.Model):
     rmb_lkr_rate = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
     purchase_price_lkr = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
 
+    # --- selling side ---
+    selling_price_lkr = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+    )   # default / list price; the ACTUAL sold price lives on each invoice line
+
     # --- stock level ---
     quantity_on_hand = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal("0"))
     reorder_level = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal("0"))
@@ -28,6 +33,8 @@ class StockItem(models.Model):
     notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    
 
     class Meta:
         db_table = "stock_item"
@@ -78,6 +85,13 @@ class StockMovement(models.Model):
     delta = models.DecimalField(max_digits=12, decimal_places=4)
     reason = models.CharField(max_length=20, choices=Reason.choices)
     balance_after = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+
+    # price snapshot for this event (history). PURCHASE rows carry the first
+    # three; SALE / EDIT_ADJUST rows carry unit_price_lkr.
+    unit_price_rmb = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    rmb_lkr_rate = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
+    unit_cost_lkr = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    unit_price_lkr = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
 
     invoice_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     invoice_number = models.CharField(max_length=32, blank=True)

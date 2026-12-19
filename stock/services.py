@@ -34,9 +34,9 @@ class StockConflict(Exception):
 
 
 def record_movement(item, *, delta, reason, user=None,
-                    invoice_id=None, invoice_number="", note=""):
-    """Append one ledger row and move quantity_on_hand. Locks the item row
-    (select_for_update) so concurrent writes serialise. Call inside a transaction."""
+                    invoice_id=None, invoice_number="", note="",
+                    unit_price_rmb=None, rmb_lkr_rate=None,
+                    unit_cost_lkr=None, unit_price_lkr=None):      # ← new kwargs
     delta = Decimal(delta).quantize(QTY)
     locked = StockItem.objects.select_for_update().get(pk=item.pk)
     new_balance = (locked.quantity_on_hand + delta).quantize(QTY)
@@ -51,6 +51,10 @@ def record_movement(item, *, delta, reason, user=None,
         invoice_number=invoice_number or "",
         note=note or "",
         created_by=user if (user and user.is_authenticated) else None,
+        unit_price_rmb=unit_price_rmb,     # ← new
+        rmb_lkr_rate=rmb_lkr_rate,         # ← new
+        unit_cost_lkr=unit_cost_lkr,       # ← new
+        unit_price_lkr=unit_price_lkr,     # ← new
     )
 
 
@@ -73,6 +77,7 @@ def sync_invoice_stock(*, invoice_id, invoice_number, requirements,
     `requirements` ({stock_item_id: Decimal qty}). Posts the minimum delta per
     item. Raises StockConflict (rolls back) when a part would go negative and
     override is False."""
+    prices = prices or {}
     requirements = {sid: Decimal(q).quantize(QTY) for sid, q in requirements.items()}
     already = _already_out(invoice_id)
 
@@ -136,6 +141,7 @@ def sync_invoice_stock(*, invoice_id, invoice_number, requirements,
         record_movement(
             item, delta=delta, reason=reason, user=user,
             invoice_id=invoice_id, invoice_number=invoice_number,
+            unit_price_lkr=(prices.get(item.id) if delta < ZERO else None),  # ← sale price
         )
 
 
@@ -171,6 +177,7 @@ def item_to_dict(item, *, with_movements=False):
         "purchase_price_rmb": _num(item.purchase_price_rmb),
         "rmb_lkr_rate": _num(item.rmb_lkr_rate),
         "purchase_price_lkr": _num(item.purchase_price_lkr),
+        "selling_price_lkr": _num(item.selling_price_lkr),
         "quantity_on_hand": str(item.quantity_on_hand),
         "reorder_level": str(item.reorder_level),
         "low_stock": item.quantity_on_hand <= item.reorder_level,
@@ -197,8 +204,55 @@ def movement_to_dict(m):
         "created_by": (m.created_by.get_full_name() or m.created_by.username)
         if m.created_by else None,
         "created_at": m.created_at.isoformat() if m.created_at else None,
+        "unit_price_rmb": _num(m.unit_price_rmb),
+        "rmb_lkr_rate": _num(m.rmb_lkr_rate),
+        "unit_cost_lkr": _num(m.unit_cost_lkr),
+        "unit_price_lkr": _num(m.unit_price_lkr),
     }
 
 
 def _num(value):
     return None if value is None else str(value)
+
+def stock_stats(limit=8):
+    """Dashboard rankings. Read-only aggregation over the ledger.
+    'Sold' = units that left on invoices, net of cancellations."""
+    sold_rows = (
+        StockMovement.objects
+        .filter(reason__in=_INVOICE_REASONS)
+        .values("stock_item_id")
+        .annotate(net=Sum("delta"))
+    )
+    sold = {r["stock_item_id"]: -(r["net"] or ZERO) for r in sold_rows}  # + = sold out
+
+    active = list(StockItem.objects.filter(is_active=True))
+
+    def base(i, metric):
+        return {
+            "id": i.id,
+            "part_number": i.part_number,
+            "description": i.description,
+            "brand": i.brand,
+            "metric": str(metric),
+        }
+
+    by_sold = sorted(active, key=lambda i: sold.get(i.id, ZERO))
+    most_sold = [base(i, sold.get(i.id, ZERO))
+                 for i in reversed(by_sold) if sold.get(i.id, ZERO) > 0][:limit]
+    least_sold = [base(i, sold.get(i.id, ZERO)) for i in by_sold][:limit]
+
+    by_stock = sorted(active, key=lambda i: i.quantity_on_hand)
+    most_in_stock = [base(i, i.quantity_on_hand) for i in reversed(by_stock)][:limit]
+    low_stock = [
+        dict(base(i, i.quantity_on_hand),
+             reorder_level=str(i.reorder_level),
+             low_stock=(i.quantity_on_hand <= i.reorder_level))
+        for i in by_stock
+    ][:limit]
+
+    return {
+        "most_sold": most_sold,
+        "least_sold": least_sold,
+        "most_in_stock": most_in_stock,
+        "low_stock": low_stock,
+    }

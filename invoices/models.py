@@ -260,6 +260,10 @@ class InvoiceItem(models.Model):
         choices=Invoice.Warranty.choices,   # same full list as the invoice
         default=Invoice.Warranty.NONE,
     )
+    stock_item = models.ForeignKey(
+        "stock.StockItem", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="invoice_items",
+    )
 
     # Frozen at issue: (qty * unit_price) - discount.
     line_total = models.DecimalField(max_digits=12, decimal_places=2)

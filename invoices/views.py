@@ -1,5 +1,7 @@
 import json
 from decimal import Decimal, InvalidOperation
+from stock import services as stock_services
+from stock.services import StockConflict
 
 from django.http import JsonResponse
 from django.views import View
@@ -304,6 +306,7 @@ def build_items(invoice, raw_items):
             unit_price=unit_price,
             discount_percent=discount,
             warranty=warranty,
+            stock_item_id=raw.get('stock_item'),
         )
         item.line_total = item.compute_line_total()   # re-freeze it
         item.save()
@@ -372,6 +375,14 @@ def detect_conflicts(old_total, new_total, paid):
             f'LKR {new_total - paid:,.2f}.'
         ),
     }]
+
+def build_stock_requirements(invoice):
+    req, prices = {}, {}
+    for item in invoice.items.all():
+        if item.stock_item_id:
+            req[item.stock_item_id] = req.get(item.stock_item_id, Decimal("0")) + item.quantity
+            prices[item.stock_item_id] = item.unit_price   # sold unit price (LKR)
+    return req, prices
 
 @method_decorator(csrf_exempt, name='dispatch')
 class InvoiceListCreateView(View):
@@ -513,6 +524,7 @@ class InvoiceListCreateView(View):
                         unit_price=to_decimal(raw.get('unit_price', 0), 'unit_price'),
                         discount_percent=to_decimal(raw.get('discount_percent', 0), 'discount_percent'),
                         warranty=raw.get('warranty', 'NONE'),
+                        stock_item_id=raw.get('stock_item'),
                     )
                     item.line_total = item.compute_line_total()   # freeze it
                     item.save()
@@ -548,12 +560,27 @@ class InvoiceListCreateView(View):
                         else:
                             invoice.status = Invoice.Status.PAID
 
+                # ---- deduct stock for the issued invoice ----
+                req, prices = build_stock_requirements(invoice)
+                stock_services.sync_invoice_stock(
+                    invoice_id=invoice.id, invoice_number=invoice.invoice_number,
+                    requirements=req, prices=prices,
+                    override=bool(data.get("override")), user=request.user,
+                )
                 invoice.save()
 
         except ValueError as e:
             # bad number somewhere in the items / advance → clean 400,
             # and the atomic block already rolled everything back.
             return JsonResponse({'error': str(e)}, status=400)
+        except StockConflict as sc:
+            # not enough stock and no override → clean 409, fully rolled back
+            return JsonResponse({
+                'error': 'Not enough stock for one or more parts.',
+                'needs_override': True,
+                'conflicts': sc.conflicts,
+                'preview': sc.preview,
+            }, status=409)
 
         return JsonResponse(invoice_to_dict(invoice, full=True), status=201)
 
@@ -760,6 +787,21 @@ class InvoiceDetailView(View):
                 {'needs_override': True, 'conflicts': conflicts, 'preview': preview},
             )
 
+        # ---- reconcile stock to the NEW line quantities ----------------
+        # runs on the rebuilt items; a shortfall rolls the whole edit back
+        try:
+            stock_req, stock_prices = build_stock_requirements(invoice)
+            stock_services.sync_invoice_stock(
+                invoice_id=invoice.id, invoice_number=invoice.invoice_number,
+                requirements=stock_req, prices=stock_prices,
+                override=override, user=request.user,
+            )
+        except StockConflict as sc:
+            raise ApiProblem(
+                'Not enough stock for one or more parts.', 409,
+                {'needs_override': True, 'conflicts': sc.conflicts, 'preview': sc.preview},
+            )
+
         # nothing actually changed → don't write an audit row for a no-op
         if not changes:
             return invoice
@@ -911,33 +953,40 @@ class InvoiceCancelView(View):
 
     # POST /api/invoices/<int:pk>/cancel/
     #
-    # Sets status to CANCELLED and records cancelled_at. The row
-    # stays in the database — the invoice number is spent, never reused.
+    # Sets status to CANCELLED, records cancelled_at, and returns the
+    # units to stock (CANCEL_RESTOCK). The row stays in the database —
+    # the invoice number is spent, never reused.
     # Body: none (or {reason})
 
     def post(self, request, pk):
+        try:
+            data = json.loads(request.body) if request.body else {}
+        except json.JSONDecodeError:
+            return JsonResponse({'error': 'Invalid JSON'}, status=400)
+        reason = data.get('reason', '')
+
         with transaction.atomic():
             try:
                 invoice = Invoice.objects.select_for_update().get(id=pk)
             except Invoice.DoesNotExist:
                 return JsonResponse({'error': 'Invoice not found'}, status=404)
 
-        if invoice.status == Invoice.Status.CANCELLED:
-            return JsonResponse({'error': 'Invoice is already cancelled'}, status=400)
+            # guard FIRST, before we touch anything — so a second cancel
+            # can't restock the same invoice twice
+            if invoice.status == Invoice.Status.CANCELLED:
+                return JsonResponse({'error': 'Invoice is already cancelled'}, status=400)
 
-        # reason is optional; if sent, tuck it into notes
-        try:
-            data = json.loads(request.body) if request.body else {}
-        except json.JSONDecodeError:
-            return JsonResponse({'error': 'Invalid JSON'}, status=400)
+            invoice.status = Invoice.Status.CANCELLED
+            invoice.cancelled_at = timezone.now()
+            if reason:
+                invoice.notes = (invoice.notes + f'\nCancelled: {reason}').strip()
+            invoice.save()
 
-        reason = data.get('reason', '')
-
-        invoice.status = Invoice.Status.CANCELLED
-        invoice.cancelled_at = timezone.now()
-        if reason:
-            invoice.notes = (invoice.notes + f'\nCancelled: {reason}').strip()
-        invoice.save()
+            # put the stock back
+            stock_services.restock_invoice(
+                invoice_id=invoice.id, invoice_number=invoice.invoice_number,
+                user=request.user,
+            )
 
         return JsonResponse(invoice_to_dict(invoice, full=True))
 

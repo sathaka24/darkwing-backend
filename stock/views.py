@@ -95,6 +95,9 @@ class StockListCreateView(View):
                     rmb_lkr_rate=_dec(data.get("rmb_lkr_rate"), "rmb_lkr_rate", places="0.0001", allow_none=True),
                     reorder_level=_dec(data.get("reorder_level", "0"), "reorder_level") or Decimal("0"),
                     notes=(data.get("notes") or "").strip(),
+                    selling_price_lkr=_dec(
+                        data.get("selling_price_lkr"), "selling_price_lkr",
+                        places="0.01", allow_none=True),
                 )
                 item.save()
                 _set_models(item, data.get("models"))
@@ -105,6 +108,9 @@ class StockListCreateView(View):
                         item, delta=opening,
                         reason=StockMovement.Reason.PURCHASE,
                         user=request.user, note="Opening stock",
+                        unit_price_rmb=item.purchase_price_rmb,   # ← new
+                        rmb_lkr_rate=item.rmb_lkr_rate,           # ← new
+                        unit_cost_lkr=item.purchase_price_lkr,    # ← new
                     )
 
             item.refresh_from_db()
@@ -136,6 +142,10 @@ class StockDetailView(View):
                     item.description = desc
                 if "brand" in data:
                     item.brand = (data.get("brand") or "").strip()
+                if "selling_price_lkr" in data:
+                    item.selling_price_lkr = _dec(
+                        data.get("selling_price_lkr"), "selling_price_lkr",
+                        places="0.01", allow_none=True)
                 # … purchaser / unit_weight_grams / purchase_price_rmb /
                 #    rmb_lkr_rate / reorder_level / is_active / notes …
                 item.save()
@@ -187,16 +197,36 @@ class StockMovementView(View):
 
             with transaction.atomic():
                 if kind == "PURCHASE":
-                    # optionally update the part's standard cost
-                    # (purchaser / purchase_price_rmb / rmb_lkr_rate) then item.save()
-                    ...
-                services.record_movement(
-                    item, delta=delta, reason=reason, user=request.user,
-                    note=(data.get("note") or "").strip(),
-                )
+                    if "purchaser" in data:
+                        item.purchaser = (data.get("purchaser") or "").strip()
+                    if "purchase_price_rmb" in data:
+                        item.purchase_price_rmb = _dec(data.get("purchase_price_rmb"),
+                                                       "purchase_price_rmb", places="0.01", allow_none=True)
+                    if "rmb_lkr_rate" in data:
+                        item.rmb_lkr_rate = _dec(data.get("rmb_lkr_rate"),
+                                                 "rmb_lkr_rate", places="0.0001", allow_none=True)
+                    item.save()  # recomputes purchase_price_lkr
+                    services.record_movement(
+                        item, delta=delta, reason=reason, user=request.user,
+                        note=(data.get("note") or "").strip(),
+                        unit_price_rmb=item.purchase_price_rmb,
+                        rmb_lkr_rate=item.rmb_lkr_rate,
+                        unit_cost_lkr=item.purchase_price_lkr,
+                    )
+                else:
+                    services.record_movement(
+                        item, delta=delta, reason=reason, user=request.user,
+                        note=(data.get("note") or "").strip(),
+                    )
             item.refresh_from_db()
             return JsonResponse(services.item_to_dict(item, with_movements=True), status=201)
         except _Bad as e:
             return _err(e)
 
-    
+class StockStatsView(View):
+    def get(self, request):
+        try:
+            limit = int(request.GET.get("limit", 8) or 8)
+        except (TypeError, ValueError):
+            limit = 8
+        return JsonResponse(services.stock_stats(limit=max(1, min(limit, 50))))
