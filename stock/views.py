@@ -77,6 +77,7 @@ class StockListCreateView(View):
     def post(self, request):
         try:
             data = _body(request)
+
             part_number = (data.get("part_number") or "").strip()
             description = (data.get("description") or "").strip()
             if not part_number:
@@ -84,40 +85,56 @@ class StockListCreateView(View):
             if not description:
                 raise _Bad("description is required.")
 
-            with transaction.atomic():
-                item = StockItem(
-                    part_number=part_number,
-                    description=description,
-                    brand=(data.get("brand") or "").strip(),
-                    purchaser=(data.get("purchaser") or "").strip(),
-                    unit_weight_grams=_dec(data.get("unit_weight_grams"), "unit_weight_grams", places="0.001", allow_none=True),
-                    purchase_price_rmb=_dec(data.get("purchase_price_rmb"), "purchase_price_rmb", places="0.01", allow_none=True),
-                    rmb_lkr_rate=_dec(data.get("rmb_lkr_rate"), "rmb_lkr_rate", places="0.0001", allow_none=True),
-                    reorder_level=_dec(data.get("reorder_level", "0"), "reorder_level") or Decimal("0"),
-                    notes=(data.get("notes") or "").strip(),
-                    selling_price_lkr=_dec(
-                        data.get("selling_price_lkr"), "selling_price_lkr",
-                        places="0.01", allow_none=True),
-                )
-                item.save()
-                _set_models(item, data.get("models"))
+            brand = (data.get("brand") or "").strip()
 
-                opening = _dec(data.get("opening_quantity"), "opening_quantity", allow_none=True)
-                if opening and opening > 0:
-                    services.record_movement(
-                        item, delta=opening,
-                        reason=StockMovement.Reason.PURCHASE,
-                        user=request.user, note="Opening stock",
-                        unit_price_rmb=item.purchase_price_rmb,   # ← new
-                        rmb_lkr_rate=item.rmb_lkr_rate,           # ← new
-                        unit_cost_lkr=item.purchase_price_lkr,    # ← new
-                    )
+            # parse the optional numbers once (each raises _Bad on a bad value)
+            weight  = _dec(data.get("unit_weight_grams"), "unit_weight_grams", places="0.001", allow_none=True)
+            rmb     = _dec(data.get("purchase_price_rmb"), "purchase_price_rmb", places="0.01", allow_none=True)
+            rate    = _dec(data.get("rmb_lkr_rate"), "rmb_lkr_rate", places="0.0001", allow_none=True)
+            selling = _dec(data.get("selling_price_lkr"), "selling_price_lkr", places="0.01", allow_none=True)
+            reorder = _dec(data.get("reorder_level"), "reorder_level", allow_none=True)
+            opening = _dec(data.get("opening_quantity"), "opening_quantity", allow_none=True) or Decimal("0")
+
+            # the bucket's fields. Drop the ones the form left blank so a NEW
+            # row falls back to the model defaults, and a TOP-UP of an existing
+            # part isn't reset to blanks.
+            defaults = {
+                "description": description,
+                "unit_weight_grams": weight,
+                "purchaser": (data.get("purchaser") or "").strip() or None,
+                "purchase_price_rmb": rmb,
+                "rmb_lkr_rate": rate,
+                "reorder_level": reorder,
+                "selling_price_lkr": selling,
+                "notes": (data.get("notes") or "").strip() or None,
+            }
+            defaults = {k: v for k, v in defaults.items() if v is not None}
+
+            with transaction.atomic():
+                # find the bucket (same part_number + brand) or create it,
+                # then add the opening quantity as a dated PURCHASE
+                item, created = services.add_or_receive(
+                    part_number=part_number,
+                    brand=brand,
+                    qty=opening,
+                    rmb=rmb,
+                    rate=rate,
+                    user=request.user,
+                    defaults=defaults,
+                )
+                # the fits-models applicability list only when we CREATED the
+                # bucket — topping up an existing part leaves its models alone
+                if created:
+                    _set_models(item, data.get("models"))
 
             item.refresh_from_db()
-            return JsonResponse(services.item_to_dict(item), status=201)
+            # 201 = a new part was created; 200 = stock added to an existing one
+            return JsonResponse(services.item_to_dict(item), status=201 if created else 200)
+
         except _Bad as e:
             return _err(e)
 
+        
 @method_decorator(csrf_exempt, name="dispatch")
 class StockDetailView(View):
 

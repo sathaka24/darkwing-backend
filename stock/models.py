@@ -1,6 +1,7 @@
 from decimal import Decimal
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Lower
 
 TWO = Decimal("0.01")   # money rounding helper (2 decimal places)
 
@@ -34,6 +35,7 @@ class StockItem(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    avg_cost_lkr = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     
 
     class Meta:
@@ -42,6 +44,12 @@ class StockItem(models.Model):
         indexes = [
             models.Index(fields=["part_number"]),
             models.Index(fields=["is_active"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                Lower("part_number"), Lower("brand"),
+                name="uq_stock_part_brand",
+            ),
         ]
 
     def compute_purchase_price_lkr(self):

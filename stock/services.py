@@ -72,7 +72,7 @@ def _already_out(invoice_id):
 
 @transaction.atomic
 def sync_invoice_stock(*, invoice_id, invoice_number, requirements,
-                       override=False, user=None):
+                       prices=None, override=False, user=None):
     """Reconcile the ledger so the net stock removed for this invoice equals
     `requirements` ({stock_item_id: Decimal qty}). Posts the minimum delta per
     item. Raises StockConflict (rolls back) when a part would go negative and
@@ -256,3 +256,51 @@ def stock_stats(limit=8):
         "most_in_stock": most_in_stock,
         "low_stock": low_stock,
     }
+
+def receive_stock(item, *, qty, user=None, unit_price_rmb=None,
+                  rmb_lkr_rate=None, note=""):
+    """Add stock via a PURCHASE movement and roll the weighted-average cost."""
+    qty = Decimal(qty).quantize(QTY)
+    unit_cost = None
+    if unit_price_rmb is not None and rmb_lkr_rate is not None:
+        unit_cost = (Decimal(unit_price_rmb) * Decimal(rmb_lkr_rate)).quantize(Decimal("0.01"))
+
+    locked = StockItem.objects.select_for_update().get(pk=item.pk)
+    old_qty = locked.quantity_on_hand
+
+    # weighted average: only move it when this purchase has a known cost
+    if unit_cost is not None and (old_qty + qty) > 0:
+        old_avg = locked.avg_cost_lkr if locked.avg_cost_lkr is not None else unit_cost
+        locked.avg_cost_lkr = (
+            (old_qty * old_avg + qty * unit_cost) / (old_qty + qty)
+        ).quantize(Decimal("0.01"))
+        locked.save(update_fields=["avg_cost_lkr", "updated_at"])
+
+    return record_movement(
+        locked, delta=qty, reason=StockMovement.Reason.PURCHASE, user=user,
+        note=note, unit_price_rmb=unit_price_rmb, rmb_lkr_rate=rmb_lkr_rate,
+        unit_cost_lkr=unit_cost,
+    )
+
+def add_or_receive(*, part_number, brand, qty, user, rmb=None, rate=None,
+                   defaults=None, note=""):
+    """Top up an existing part (same part_number + brand) or create a new one."""
+    existing = (StockItem.objects
+                .filter(part_number__iexact=part_number, brand__iexact=brand)
+                .first())
+    created = existing is None
+    if created:
+        item = StockItem(part_number=part_number, brand=brand, **(defaults or {}))
+        item.save()
+    else:
+        item = existing
+        # optionally refresh fields the form sent (weight, reorder, selling price)
+        for k, v in (defaults or {}).items():
+            if v not in (None, "") and k not in ("part_number", "brand", "description"):
+                setattr(item, k, v)
+        item.save()
+
+    if qty and Decimal(qty) > 0:
+        receive_stock(item, qty=qty, user=user, unit_price_rmb=rmb,
+                      rmb_lkr_rate=rate, note=note or ("Opening stock" if created else "Received"))
+    return item, created
