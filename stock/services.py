@@ -9,8 +9,13 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Sum
+from django.db import connection
+from django.db.models import Max
 
 from .models import StockItem, StockMovement
+
+_STOCK_NUMBER_LOCK = 42071  # any fixed int, unique to this purpose
+
 
 QTY = Decimal("0.0001")
 ZERO = Decimal("0")
@@ -32,6 +37,11 @@ class StockConflict(Exception):
         self.preview = preview
         super().__init__("Not enough stock for one or more parts.")
 
+class DuplicateStockCode(Exception):
+    """A typed stock_code that's already taken."""
+    def __init__(self, stock_number):
+        self.stock_number = stock_number
+        super().__init__(f"Stock code DW{stock_number:05d} is already in use.")
 
 def record_movement(item, *, delta, reason, user=None,
                     invoice_id=None, invoice_number="", note="",
@@ -168,6 +178,8 @@ def restock_invoice(*, invoice_id, invoice_number, user=None):
 def item_to_dict(item, *, with_movements=False):
     data = {
         "id": item.id,
+        "stock_number": item.stock_number,
+        "stock_code": item.stock_code,
         "part_number": item.part_number,
         "description": item.description,
         "brand": item.brand,
@@ -283,18 +295,21 @@ def receive_stock(item, *, qty, user=None, unit_price_rmb=None,
     )
 
 def add_or_receive(*, part_number, brand, qty, user, rmb=None, rate=None,
-                   defaults=None, note=""):
+                   defaults=None, note="", requested_number=None):
     """Top up an existing part (same part_number + brand) or create a new one."""
-    existing = (StockItem.objects
-                .filter(part_number__iexact=part_number, brand__iexact=brand)
-                .first())
+    part_number = (part_number or "").strip()
+    existing = None
+    if part_number:                      # blank number → always a new part
+        existing = (StockItem.objects
+                    .filter(part_number__iexact=part_number, brand__iexact=brand)
+                    .first())
     created = existing is None
     if created:
         item = StockItem(part_number=part_number, brand=brand, **(defaults or {}))
+        assign_stock_number(item, requested=requested_number)   # mint / honour DW code
         item.save()
     else:
         item = existing
-        # optionally refresh fields the form sent (weight, reorder, selling price)
         for k, v in (defaults or {}).items():
             if v not in (None, "") and k not in ("part_number", "brand", "description"):
                 setattr(item, k, v)
@@ -302,5 +317,22 @@ def add_or_receive(*, part_number, brand, qty, user, rmb=None, rate=None,
 
     if qty and Decimal(qty) > 0:
         receive_stock(item, qty=qty, user=user, unit_price_rmb=rmb,
-                      rmb_lkr_rate=rate, note=note or ("Opening stock" if created else "Received"))
+                      rmb_lkr_rate=rate,
+                      note=note or ("Opening stock" if created else "Received"))
     return item, created
+
+
+def assign_stock_number(item, requested=None):
+    """Give `item` its DW number. Must run inside transaction.atomic().
+    requested=None -> next MAX+1; otherwise honour the typed number
+    (must be unique, else DuplicateStockCode)."""
+    if item.stock_number is not None:
+        return
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", [_STOCK_NUMBER_LOCK])
+    if requested is not None:
+        if StockItem.objects.filter(stock_number=requested).exists():
+            raise DuplicateStockCode(requested)
+        item.stock_number = requested
+    else:
+        item.stock_number = (StockItem.objects.aggregate(m=Max("stock_number"))["m"] or 0) + 1

@@ -2,12 +2,14 @@ from decimal import Decimal
 from django.conf import settings
 from django.db import models
 from django.db.models.functions import Lower
+from django.db.models import Max
 
 TWO = Decimal("0.01")   # money rounding helper (2 decimal places)
 
 class StockItem(models.Model):
     # --- identity / search ---
-    part_number = models.CharField(max_length=100, db_index=True)
+    part_number = models.CharField(max_length=100, db_index=True, blank=True)   # ← blank allowed
+    stock_number = models.PositiveIntegerField(unique=True, null=True, blank=True, editable=False)
     description = models.CharField(max_length=255)
     brand = models.CharField(max_length=100, blank=True)
 
@@ -49,6 +51,7 @@ class StockItem(models.Model):
             models.UniqueConstraint(
                 Lower("part_number"), Lower("brand"),
                 name="uq_stock_part_brand",
+                condition=~models.Q(part_number=""),   # ← only enforce when a number is present
             ),
         ]
 
@@ -68,6 +71,15 @@ class StockItem(models.Model):
     @property
     def can_delete(self):
         return not self.movements.exists()
+
+    @property
+    def stock_code(self):
+        return f"DW{self.stock_number:05d}" if self.stock_number else None
+
+    @classmethod
+    def peek_next_number(cls):
+        """Read-only 'what would the next number be' — does not reserve anything."""
+        return (cls.objects.aggregate(m=Max("stock_number"))["m"] or 0) + 1
 
 
 class StockItemModel(models.Model):

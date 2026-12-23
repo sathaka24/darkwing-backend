@@ -7,6 +7,7 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.db import transaction
+from django.db.models import Max  # if not already imported
 
 from .models import StockItem, StockItemModel, StockMovement
 from . import services
@@ -36,6 +37,14 @@ def _dec(value, field, *, places="0.0001", allow_none=False):
         return Decimal(str(value)).quantize(Decimal(places))
     except (InvalidOperation, ValueError):
         raise _Bad(f"{field} is not a valid number.")
+
+def parse_stock_number(value):
+    """ "DW00042" | "42" | 42  ->  42 ;  bad input -> None """
+    s = str(value).strip().upper()
+    if s.startswith("DW"):
+        s = s[2:]
+    s = s.lstrip("0") or "0"
+    return int(s) if s.isdigit() else None
 
 def _set_models(item, models_list):
     item.models.all().delete()
@@ -87,7 +96,16 @@ class StockListCreateView(View):
 
             brand = (data.get("brand") or "").strip()
 
-            # parse the optional numbers once (each raises _Bad on a bad value)
+            # optional typed DW code — only applied when a NEW part is created
+            requested_number = None
+            raw_code = data.get("stock_code")
+            if raw_code in (None, ""):
+                raw_code = data.get("stock_number")
+            if raw_code not in (None, ""):
+                requested_number = parse_stock_number(raw_code)
+                if requested_number is None or requested_number <= 0:
+                    raise _Bad("stock_code must be a positive code like DW00042.")
+
             weight  = _dec(data.get("unit_weight_grams"), "unit_weight_grams", places="0.001", allow_none=True)
             rmb     = _dec(data.get("purchase_price_rmb"), "purchase_price_rmb", places="0.01", allow_none=True)
             rate    = _dec(data.get("rmb_lkr_rate"), "rmb_lkr_rate", places="0.0001", allow_none=True)
@@ -95,9 +113,6 @@ class StockListCreateView(View):
             reorder = _dec(data.get("reorder_level"), "reorder_level", allow_none=True)
             opening = _dec(data.get("opening_quantity"), "opening_quantity", allow_none=True) or Decimal("0")
 
-            # the bucket's fields. Drop the ones the form left blank so a NEW
-            # row falls back to the model defaults, and a TOP-UP of an existing
-            # part isn't reset to blanks.
             defaults = {
                 "description": description,
                 "unit_weight_grams": weight,
@@ -111,8 +126,6 @@ class StockListCreateView(View):
             defaults = {k: v for k, v in defaults.items() if v is not None}
 
             with transaction.atomic():
-                # find the bucket (same part_number + brand) or create it,
-                # then add the opening quantity as a dated PURCHASE
                 item, created = services.add_or_receive(
                     part_number=part_number,
                     brand=brand,
@@ -121,19 +134,18 @@ class StockListCreateView(View):
                     rate=rate,
                     user=request.user,
                     defaults=defaults,
+                    requested_number=requested_number,   # ← new
                 )
-                # the fits-models applicability list only when we CREATED the
-                # bucket — topping up an existing part leaves its models alone
                 if created:
                     _set_models(item, data.get("models"))
 
             item.refresh_from_db()
-            # 201 = a new part was created; 200 = stock added to an existing one
             return JsonResponse(services.item_to_dict(item), status=201 if created else 200)
 
+        except services.DuplicateStockCode as e:
+            return JsonResponse({"error": str(e), "field": "stock_code"}, status=409)
         except _Bad as e:
             return _err(e)
-
         
 @method_decorator(csrf_exempt, name="dispatch")
 class StockDetailView(View):
@@ -148,10 +160,7 @@ class StockDetailView(View):
             data = _body(request)
             with transaction.atomic():
                 if "part_number" in data:
-                    pn = (data.get("part_number") or "").strip()
-                    if not pn:
-                        raise _Bad("part_number cannot be blank.")
-                    item.part_number = pn
+                    item.part_number = (data.get("part_number") or "").strip()
                 if "description" in data:
                     desc = (data.get("description") or "").strip()
                     if not desc:
@@ -247,3 +256,8 @@ class StockStatsView(View):
         except (TypeError, ValueError):
             limit = 8
         return JsonResponse(services.stock_stats(limit=max(1, min(limit, 50))))
+
+class StockNextCodeView(View):
+    def get(self, request):
+        n = (StockItem.objects.aggregate(m=Max("stock_number"))["m"] or 0) + 1
+        return JsonResponse({"stock_number": n, "stock_code": f"DW{n:05d}"})
